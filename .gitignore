@@ -1,0 +1,36 @@
+# Build
+build/
+out/
+cmake-build-*/
+
+# Visual Studio
+.vs/
+*.vcxproj.user
+*.suo
+*.ncb
+*.sdf
+*.opensdf
+*.opendb
+x64/
+x86/
+Debug/
+Release/
+
+# Binaries
+*.exe
+*.dll
+*.lib
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+
+# Third-party bundled sources (download yourself)
+third_party/sqlite3.c
+third_party/sqlite3.h
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
