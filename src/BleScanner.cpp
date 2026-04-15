@@ -349,6 +349,204 @@ bool ConnectAndListen(uint64_t deviceAddress, DataCallback onData)
     return true;
 }
 
+// ── FetchBandInfo ───────────────────────────────────────────────────────────
+
+// Known GATT UUIDs for MOYOUNG V2 devices
+static constexpr const char* SVC_GENERIC_ACCESS  = "00001800-0000-1000-8000-00805f9b34fb";
+static constexpr const char* SVC_DEVICE_INFO     = "0000180a-0000-1000-8000-00805f9b34fb";
+static constexpr const char* SVC_BATTERY          = "0000180f-0000-1000-8000-00805f9b34fb";
+static constexpr const char* SVC_MOYOUNG_DATA     = "0000feea-0000-1000-8000-00805f9b34fb";
+static constexpr const char* SVC_HEART_RATE       = "0000180d-0000-1000-8000-00805f9b34fb";
+static constexpr const char* SVC_MOYOUNG_STATUS   = "0000fee7-0000-1000-8000-00805f9b34fb";
+
+static constexpr const char* CHR_DEVICE_NAME     = "00002a00-0000-1000-8000-00805f9b34fb";
+static constexpr const char* CHR_SERIAL          = "00002a25-0000-1000-8000-00805f9b34fb";
+static constexpr const char* CHR_HW_REV          = "00002a27-0000-1000-8000-00805f9b34fb";
+static constexpr const char* CHR_FW_REV          = "00002a28-0000-1000-8000-00805f9b34fb";
+static constexpr const char* CHR_MANUFACTURER    = "00002a29-0000-1000-8000-00805f9b34fb";
+static constexpr const char* CHR_BATTERY_LEVEL   = "00002a19-0000-1000-8000-00805f9b34fb";
+static constexpr const char* CHR_MOY_ACTIVITY    = "0000fee1-0000-1000-8000-00805f9b34fb";
+static constexpr const char* CHR_MOY_WRITE       = "0000fee2-0000-1000-8000-00805f9b34fb";
+static constexpr const char* CHR_MOY_NOTIFY      = "0000fee3-0000-1000-8000-00805f9b34fb";
+
+static std::string ReadCharAsString(BluetoothLEDevice const& device, const char* svcUuid, const char* chrUuid)
+{
+    auto svcResult = device.GetGattServicesForUuidAsync(guid(svcUuid)).get();
+    if (svcResult.Status() != GattCommunicationStatus::Success || svcResult.Services().Size() == 0)
+        return {};
+    auto charResult = svcResult.Services().GetAt(0).GetCharacteristicsForUuidAsync(guid(chrUuid)).get();
+    if (charResult.Status() != GattCommunicationStatus::Success || charResult.Characteristics().Size() == 0)
+        return {};
+    auto readResult = charResult.Characteristics().GetAt(0).ReadValueAsync().get();
+    if (readResult.Status() != GattCommunicationStatus::Success)
+        return {};
+    auto bytes = BufferToBytes(readResult.Value());
+    return std::string(bytes.begin(), bytes.end());
+}
+
+static std::vector<uint8_t> ReadCharAsBytes(BluetoothLEDevice const& device, const char* svcUuid, const char* chrUuid)
+{
+    auto svcResult = device.GetGattServicesForUuidAsync(guid(svcUuid)).get();
+    if (svcResult.Status() != GattCommunicationStatus::Success || svcResult.Services().Size() == 0)
+        return {};
+    auto charResult = svcResult.Services().GetAt(0).GetCharacteristicsForUuidAsync(guid(chrUuid)).get();
+    if (charResult.Status() != GattCommunicationStatus::Success || charResult.Characteristics().Size() == 0)
+        return {};
+    auto readResult = charResult.Characteristics().GetAt(0).ReadValueAsync().get();
+    if (readResult.Status() != GattCommunicationStatus::Success)
+        return {};
+    return BufferToBytes(readResult.Value());
+}
+
+static bool WriteToChar(BluetoothLEDevice const& device, const char* svcUuid, const char* chrUuid,
+                         const std::vector<uint8_t>& data)
+{
+    auto svcResult = device.GetGattServicesForUuidAsync(guid(svcUuid)).get();
+    if (svcResult.Status() != GattCommunicationStatus::Success || svcResult.Services().Size() == 0)
+        return false;
+    auto charResult = svcResult.Services().GetAt(0).GetCharacteristicsForUuidAsync(guid(chrUuid)).get();
+    if (charResult.Status() != GattCommunicationStatus::Success || charResult.Characteristics().Size() == 0)
+        return false;
+    auto c = charResult.Characteristics().GetAt(0);
+    auto writeResult = c.WriteValueAsync(BytesToBuffer(data), GattWriteOption::WriteWithoutResponse).get();
+    return writeResult == GattCommunicationStatus::Success;
+}
+
+BandInfo FetchBandInfo(uint64_t deviceAddress, int listenSeconds)
+{
+    init_apartment();
+    BandInfo info;
+    info.addressStr = FormatAddress(deviceAddress);
+
+    std::cout << "\n  Connecting to " << info.addressStr << " ...\n";
+
+    auto device = BluetoothLEDevice::FromBluetoothAddressAsync(deviceAddress).get();
+    if (!device) {
+        std::cerr << "  ERROR: Could not connect.\n";
+        return info;
+    }
+
+    // ── Read device identity ──
+    info.name         = WideToUtf8(device.Name());
+    std::cout << "  Connected: " << info.name << "\n";
+    std::cout << "  Reading device info...";
+    info.serial       = ReadCharAsString(device, SVC_DEVICE_INFO, CHR_SERIAL);
+    info.hardware     = ReadCharAsString(device, SVC_DEVICE_INFO, CHR_HW_REV);
+    info.firmware     = ReadCharAsString(device, SVC_DEVICE_INFO, CHR_FW_REV);
+    info.manufacturer = ReadCharAsString(device, SVC_DEVICE_INFO, CHR_MANUFACTURER);
+    std::cout << " done\n";
+
+    // ── Battery ──
+    std::cout << "  Reading battery...";
+    auto battBytes = ReadCharAsBytes(device, SVC_BATTERY, CHR_BATTERY_LEVEL);
+    if (!battBytes.empty())
+        info.batteryPercent = battBytes[0];
+    std::cout << " done\n";
+
+    // ── Activity snapshot (MOYOUNG 0xFEE1) ──
+    // Format: 3 bytes steps (LE) | 3 bytes distance_m (LE) | 3 bytes calories (LE)
+    std::cout << "  Reading activity data...";
+    auto actBytes = ReadCharAsBytes(device, SVC_MOYOUNG_DATA, CHR_MOY_ACTIVITY);
+    if (actBytes.size() >= 9) {
+        info.steps        = actBytes[0] | (actBytes[1] << 8) | (actBytes[2] << 16);
+        info.distanceM    = actBytes[3] | (actBytes[4] << 8) | (actBytes[5] << 16);
+        info.caloriesKcal = actBytes[6] | (actBytes[7] << 8) | (actBytes[8] << 16);
+    }
+    std::cout << " done\n";
+
+    // ── Subscribe to MOYOUNG data notify + HR notify for live data ──
+    std::cout << "  Requesting heart rate & health data...";
+    std::mutex dataMtx;
+
+    // Subscribe to 0xFEE3 (MOYOUNG notify) and 0xFEE1
+    auto subscribeNotify = [&](const char* svcUuid, const char* chrUuid) {
+        try {
+            auto svcResult = device.GetGattServicesForUuidAsync(guid(svcUuid)).get();
+            if (svcResult.Status() != GattCommunicationStatus::Success || svcResult.Services().Size() == 0) return;
+            auto charResult = svcResult.Services().GetAt(0).GetCharacteristicsForUuidAsync(guid(chrUuid)).get();
+            if (charResult.Status() != GattCommunicationStatus::Success || charResult.Characteristics().Size() == 0) return;
+            auto c = charResult.Characteristics().GetAt(0);
+            c.WriteClientCharacteristicConfigurationDescriptorAsync(
+                GattClientCharacteristicConfigurationDescriptorValue::Notify).get();
+            c.ValueChanged([&info, &dataMtx](GattCharacteristic const& sender,
+                                              GattValueChangedEventArgs const& args)
+            {
+                auto bytes = BufferToBytes(args.CharacteristicValue());
+                std::lock_guard lk(dataMtx);
+
+                // Store raw packet
+                auto now = std::chrono::system_clock::now();
+                auto tt = std::chrono::system_clock::to_time_t(now);
+                struct tm tmBuf;
+                localtime_s(&tmBuf, &tt);
+                char timeBuf[16];
+                std::strftime(timeBuf, sizeof(timeBuf), "%H:%M:%S", &tmBuf);
+                info.rawPackets.push_back({timeBuf, GuidToString(sender.Service().Uuid()), bytes});
+
+                // Parse MOYOUNG response: FE EA <type> <len> <data...>
+                if (bytes.size() >= 4 && bytes[0] == 0xFE && bytes[1] == 0xEA) {
+                    uint8_t type = bytes[2];
+                    if (type == 0x20 && bytes.size() >= 5) {
+                        // Health data sub-packet, byte[3]=subtype, byte[4]=value
+                        uint8_t sub = bytes[3];
+                        if (sub == 0x05 || sub == 0x06) {
+                            // Heart rate response
+                            info.heartRateBpm = bytes[4];
+                        } else if (sub == 0x07) {
+                            info.spO2Percent = bytes[4];
+                        }
+                    }
+                }
+
+                // Activity update from FEE1
+                if (bytes.size() == 9 && bytes[0] != 0xFE) {
+                    info.steps        = bytes[0] | (bytes[1] << 8) | (bytes[2] << 16);
+                    info.distanceM    = bytes[3] | (bytes[4] << 8) | (bytes[5] << 16);
+                    info.caloriesKcal = bytes[6] | (bytes[7] << 8) | (bytes[8] << 16);
+                }
+
+                // Standard BLE Heart Rate format from 0x180D
+                if (bytes.size() >= 2 && bytes.size() <= 4) {
+                    bool is16bit = bytes[0] & 0x01;
+                    int hr = 0;
+                    if (is16bit && bytes.size() >= 3)
+                        hr = bytes[1] | (bytes[2] << 8);
+                    else
+                        hr = bytes[1];
+                    if (hr > 30 && hr < 220)
+                        info.heartRateBpm = hr;
+                }
+            });
+        } catch (...) {}
+    };
+
+    subscribeNotify(SVC_MOYOUNG_DATA, CHR_MOY_ACTIVITY);
+    subscribeNotify(SVC_MOYOUNG_DATA, CHR_MOY_NOTIFY);
+    subscribeNotify(SVC_HEART_RATE, "00002a37-0000-1000-8000-00805f9b34fb");
+
+    // Send request commands to the MOYOUNG write characteristic
+    std::vector<std::vector<uint8_t>> cmds = {
+        { 0xAB, 0x00, 0x04, 0x00, 0x04, 0x00, 0xFF },  // battery
+        { 0xAB, 0x00, 0x04, 0x00, 0x09, 0x00, 0xFF },  // steps
+        { 0xAB, 0x00, 0x04, 0x00, 0x0A, 0x00, 0xFF },  // heart rate
+        { 0xAB, 0x00, 0x04, 0x00, 0x0B, 0x00, 0xFF },  // blood oxygen
+        { 0xAB, 0x00, 0x04, 0x00, 0x10, 0x00, 0xFF },  // sleep
+    };
+
+    for (auto& cmd : cmds) {
+        WriteToChar(device, SVC_MOYOUNG_DATA, CHR_MOY_WRITE, cmd);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+    std::cout << " done\n";
+
+    // Wait for responses
+    std::cout << "  Listening for " << listenSeconds << "s...";
+    std::this_thread::sleep_for(std::chrono::seconds(listenSeconds));
+    std::cout << " done\n";
+
+    return info;
+}
+
 }  // namespace DaFit
 
 #endif  // DAFIT_BLE_ENABLED
